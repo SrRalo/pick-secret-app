@@ -1,6 +1,7 @@
 /**
  * Steganography utilities for encoding and decoding hidden messages in images
- * Uses LSB (Least Significant Bit) technique to hide data in image pixels
+ * Uses file concatenation technique with AES-GCM encryption
+ * More robust than LSB as it survives image recompression
  */
 
 export interface EncodeOptions {
@@ -12,218 +13,322 @@ export interface DecodeOptions {
   password?: string
 }
 
+// Delimitador único para separar la imagen del mensaje oculto
+const DELIMITER = '%%SECRET_START%%'
+
 /**
- * Simple XOR cipher for basic encryption
+ * Genera una clave de cifrado a partir de una contraseña usando PBKDF2
  */
-function xorEncrypt(text: string, key: string): string {
-  if (!key) return text
-  let result = ''
-  for (let i = 0; i < text.length; i++) {
-    result += String.fromCharCode(text.charCodeAt(i) ^ key.charCodeAt(i % key.length))
-  }
+async function getKeyFromPassword(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  const encoder = new TextEncoder()
+  const passwordBuffer = encoder.encode(password)
+
+  // Importar la contraseña como clave base
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    passwordBuffer,
+    'PBKDF2',
+    false,
+    ['deriveBits', 'deriveKey']
+  )
+
+  // Derivar una clave AES-GCM de la contraseña
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: salt,
+      iterations: 100000,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  )
+}
+
+/**
+ * Cifra un mensaje usando AES-GCM (Web Crypto API nativa)
+ */
+async function encryptMessage(message: string, password: string): Promise<Uint8Array> {
+  const encoder = new TextEncoder()
+  const messageBuffer = encoder.encode(message)
+
+  // Generar salt e IV aleatorios
+  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+
+  // Derivar la clave de la contraseña
+  const key = await getKeyFromPassword(password, salt)
+
+  // Cifrar el mensaje
+  const encryptedBuffer = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv,
+    },
+    key,
+    messageBuffer
+  )
+
+  // Combinar: [salt(16 bytes)] + [iv(12 bytes)] + [mensaje cifrado]
+  const encryptedMessage = new Uint8Array(encryptedBuffer)
+  const result = new Uint8Array(salt.length + iv.length + encryptedMessage.length)
+  result.set(salt, 0)
+  result.set(iv, salt.length)
+  result.set(encryptedMessage, salt.length + iv.length)
+
   return result
 }
 
 /**
- * Convert string to binary
+ * Descifra un mensaje usando AES-GCM
  */
-function stringToBinary(str: string): string {
-  return str
-    .split('')
-    .map((char) => char.charCodeAt(0).toString(2).padStart(8, '0'))
-    .join('')
+async function decryptMessage(encryptedData: Uint8Array, password: string): Promise<string> {
+  // Extraer salt, iv y mensaje cifrado
+  const salt = encryptedData.slice(0, 16)
+  const iv = encryptedData.slice(16, 28)
+  const encryptedMessage = encryptedData.slice(28)
+
+  // Derivar la clave de la contraseña
+  const key = await getKeyFromPassword(password, salt)
+
+  try {
+    // Descifrar el mensaje
+    const decryptedBuffer = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv,
+      },
+      key,
+      encryptedMessage
+    )
+
+    const decoder = new TextDecoder()
+    return decoder.decode(decryptedBuffer)
+  } catch (error) {
+    throw new Error('Contraseña incorrecta o datos corruptos')
+  }
 }
 
 /**
- * Convert binary to string
- */
-function binaryToString(binary: string): string {
-  const bytes = binary.match(/.{8}/g) || []
-  return bytes.map((byte) => String.fromCharCode(parseInt(byte, 2))).join('')
-}
-
-/**
- * Encode a hidden message into an image
+ * Encode a hidden message into an image using file concatenation
+ * Compatible with the EncodeOptions interface
  */
 export async function encodeMessage(
   imageFile: File,
   options: EncodeOptions
 ): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    const { message, password } = options
+  const { message, password } = options
 
-    // Encrypt message if password provided
-    const finalMessage = password ? xorEncrypt(message, password) : message
+  console.log('[Steganography] Iniciando codificación...')
+  console.log('[Steganography] Mensaje original:', message)
+  console.log('[Steganography] Longitud del mensaje:', message.length)
+  console.log('[Steganography] Con contraseña:', !!password)
 
-    // Add delimiter to mark end of message
-    const messageWithDelimiter = finalMessage + '###END###'
-    const binaryMessage = stringToBinary(messageWithDelimiter)
+  // Si hay contraseña, cifrar el mensaje
+  let finalData: Uint8Array
+  
+  if (password) {
+    console.log('[Steganography] Cifrando mensaje con AES-GCM...')
+    finalData = await encryptMessage(message, password)
+    console.log('[Steganography] Mensaje cifrado, tamaño:', finalData.length, 'bytes')
+  } else {
+    // Sin contraseña, solo codificar el mensaje como UTF-8
+    console.log('[Steganography] Sin contraseña, guardando mensaje plano')
+    const encoder = new TextEncoder()
+    finalData = encoder.encode(message)
+    console.log('[Steganography] Mensaje codificado, tamaño:', finalData.length, 'bytes')
+  }
 
-    const img = new Image()
-    img.crossOrigin = 'anonymous'
-    const reader = new FileReader()
+  // Leer la imagen como ArrayBuffer
+  const imageBuffer = await imageFile.arrayBuffer()
+  const imageArray = new Uint8Array(imageBuffer)
+  console.log('[Steganography] Imagen cargada, tamaño:', imageArray.length, 'bytes')
 
-    reader.onload = (e) => {
-      img.onload = () => {
-        try {
-          const canvas = document.createElement('canvas')
-          const ctx = canvas.getContext('2d')
-          if (!ctx) {
-            reject(new Error('Could not get canvas context'))
-            return
-          }
+  // Crear el delimitador
+  const encoder = new TextEncoder()
+  const delimiterArray = encoder.encode(DELIMITER)
+  console.log('[Steganography] Delimitador:', DELIMITER, '- tamaño:', delimiterArray.length, 'bytes')
 
-          canvas.width = img.width
-          canvas.height = img.height
-          ctx.drawImage(img, 0, 0)
+  // Concatenar: [Imagen] + [Delimitador] + [Datos (cifrados o planos)]
+  const totalLength = imageArray.length + delimiterArray.length + finalData.length
+  const result = new Uint8Array(totalLength)
 
-          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-          const data = imageData.data
+  result.set(imageArray, 0)
+  result.set(delimiterArray, imageArray.length)
+  result.set(finalData, imageArray.length + delimiterArray.length)
 
-          // Check if image has enough capacity
-          const availableBits = (data.length / 4) * 3 // RGB channels only
-          if (binaryMessage.length > availableBits) {
-            reject(new Error('Message too long for this image'))
-            return
-          }
+  console.log('[Steganography] Resultado final, tamaño:', result.length, 'bytes')
+  console.log('[Steganography] Estructura:')
+  console.log('  - Imagen:', imageArray.length, 'bytes')
+  console.log('  - Delimitador:', delimiterArray.length, 'bytes')
+  console.log('  - Datos:', finalData.length, 'bytes')
+  console.log('  - Total:', totalLength, 'bytes')
 
-          // Encode message into LSB of RGB channels
-          let messageIndex = 0
-          for (let i = 0; i < data.length && messageIndex < binaryMessage.length; i++) {
-            // Skip alpha channel (every 4th byte)
-            if ((i + 1) % 4 === 0) continue
-
-            // Replace LSB with message bit
-            data[i] = (data[i] & 0xfe) | parseInt(binaryMessage[messageIndex])
-            messageIndex++
-          }
-
-          ctx.putImageData(imageData, 0, 0)
-
-          // Convert canvas to blob
-          canvas.toBlob((blob) => {
-            if (blob) {
-              resolve(blob)
-            } else {
-              reject(new Error('Failed to create image blob'))
-            }
-          }, 'image/png')
-        } catch (error) {
-          reject(error)
-        }
-      }
-
-      img.onerror = () => reject(new Error('Failed to load image'))
-      img.src = e.target?.result as string
-    }
-
-    reader.onerror = () => reject(new Error('Failed to read file'))
-    reader.readAsDataURL(imageFile)
-  })
+  // IMPORTANTE: Usar 'image/png' para evitar recompresión
+  // PNG es un formato sin pérdida que preserva los datos exactos
+  return new Blob([result], { type: 'image/png' })
 }
 
 /**
  * Decode a hidden message from an image
+ * Compatible with the DecodeOptions interface
  */
 export async function decodeMessage(
   imageUrl: string,
   options: DecodeOptions = {}
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const { password } = options
+  const { password } = options
 
-    console.log('[v0] Starting decode for image:', imageUrl)
+  console.log('[Steganography] Iniciando decodificación...')
+  console.log('[Steganography] URL de la imagen:', imageUrl)
+  console.log('[Steganography] Con contraseña:', !!password)
 
-    const img = new Image()
-    
-    // Set crossOrigin before setting src
-    img.crossOrigin = 'anonymous'
-
-    img.onload = () => {
-      console.log('[v0] Image loaded successfully, dimensions:', img.width, 'x', img.height)
-      
-      try {
-        const canvas = document.createElement('canvas')
-        const ctx = canvas.getContext('2d')
-        if (!ctx) {
-          reject(new Error('Could not get canvas context'))
-          return
-        }
-
-        canvas.width = img.width
-        canvas.height = img.height
-        ctx.drawImage(img, 0, 0)
-
-        console.log('[v0] Image drawn to canvas')
-
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
-        const data = imageData.data
-
-        console.log('[v0] Extracted image data, total pixels:', data.length / 4)
-
-        // Extract bits from LSB of RGB channels
-        let binaryMessage = ''
-        for (let i = 0; i < data.length; i++) {
-          // Skip alpha channel
-          if ((i + 1) % 4 === 0) continue
-
-          // Get LSB
-          binaryMessage += (data[i] & 1).toString()
-        }
-
-        console.log('[v0] Extracted binary message length:', binaryMessage.length)
-
-        // Convert binary to string
-        let message = binaryToString(binaryMessage)
-
-        console.log('[v0] Converted to string, searching for delimiter...')
-
-        // Find delimiter
-        const delimiterIndex = message.indexOf('###END###')
-        if (delimiterIndex === -1) {
-          console.log('[v0] No delimiter found in message')
-          reject(new Error('No hidden message found'))
-          return
-        }
-
-        console.log('[v0] Delimiter found at index:', delimiterIndex)
-
-        message = message.substring(0, delimiterIndex)
-
-        // Decrypt if password provided
-        const finalMessage = password ? xorEncrypt(message, password) : message
-
-        console.log('[v0] Successfully decoded message, length:', finalMessage.length)
-
-        resolve(finalMessage)
-      } catch (error) {
-        console.error('[v0] Error during decode:', error)
-        reject(error)
-      }
-    }
-
-    img.onerror = (e) => {
-      console.error('[v0] Image load error:', e)
-      reject(new Error('Failed to load image. Image may not have CORS enabled or may not exist.'))
-    }
-    
-    // Append timestamp to bust cache and ensure we get the latest version
+  try {
+    // 1. Descargar la imagen con cache busting
     const urlWithCacheBust = imageUrl.includes('?') 
       ? `${imageUrl}&t=${Date.now()}` 
       : `${imageUrl}?t=${Date.now()}`
     
-    console.log('[v0] Loading image from:', urlWithCacheBust)
-    img.src = urlWithCacheBust
-  })
+    console.log('[Steganography] Descargando imagen...')
+    const response = await fetch(urlWithCacheBust, {
+      method: 'GET',
+      headers: {
+        'Cache-Control': 'no-cache',
+      },
+    })
+    
+    if (!response.ok) {
+      throw new Error(`Error al descargar la imagen: ${response.status}`)
+    }
+
+    const arrayBuffer = await response.arrayBuffer()
+    const fullData = new Uint8Array(arrayBuffer)
+    console.log('[Steganography] Imagen descargada, tamaño:', fullData.length, 'bytes')
+
+    // 2. Buscar el delimitador
+    const encoder = new TextEncoder()
+    const delimiterArray = encoder.encode(DELIMITER)
+    
+    console.log('[Steganography] Buscando delimitador:', DELIMITER)
+    let delimiterIndex = -1
+    
+    // Buscar el delimitador en los datos
+    for (let i = 0; i <= fullData.length - delimiterArray.length; i++) {
+      let match = true
+      for (let j = 0; j < delimiterArray.length; j++) {
+        if (fullData[i + j] !== delimiterArray[j]) {
+          match = false
+          break
+        }
+      }
+      if (match) {
+        delimiterIndex = i
+        console.log('[Steganography] ✓ Delimitador encontrado en posición:', delimiterIndex)
+        break
+      }
+    }
+
+    if (delimiterIndex === -1) {
+      console.error('[Steganography] ✗ No se encontró el delimitador')
+      console.log('[Steganography] Tamaño de archivo:', fullData.length, 'bytes')
+      console.log('[Steganography] Primeros 50 bytes:', Array.from(fullData.slice(0, 50)))
+      console.log('[Steganography] Últimos 50 bytes:', Array.from(fullData.slice(-50)))
+      throw new Error('No se encontró ningún mensaje oculto en esta imagen. Asegúrate de que la imagen fue creada con esta aplicación y tiene un mensaje oculto.')
+    }
+
+    // 3. Extraer los datos después del delimitador
+    const dataStart = delimiterIndex + delimiterArray.length
+    const extractedData = fullData.slice(dataStart)
+    console.log('[Steganography] Datos extraídos, tamaño:', extractedData.length, 'bytes')
+
+    if (extractedData.length === 0) {
+      throw new Error('No hay datos después del delimitador')
+    }
+
+    // 4. Descifrar o decodificar según si hay contraseña
+    let finalMessage: string
+
+    if (password) {
+      console.log('[Steganography] Descifrando mensaje con contraseña...')
+      
+      if (extractedData.length < 28) {
+        // 16 bytes (salt) + 12 bytes (iv) mínimo
+        throw new Error('Los datos cifrados están incompletos o corruptos')
+      }
+
+      try {
+        finalMessage = await decryptMessage(extractedData, password)
+        console.log('[Steganography] ✓ Mensaje descifrado exitosamente')
+      } catch (error) {
+        console.error('[Steganography] ✗ Error al descifrar:', error)
+        throw new Error('Contraseña incorrecta o datos corruptos')
+      }
+    } else {
+      console.log('[Steganography] Decodificando mensaje sin contraseña...')
+      const decoder = new TextDecoder()
+      finalMessage = decoder.decode(extractedData)
+      console.log('[Steganography] ✓ Mensaje decodificado')
+    }
+
+    console.log('[Steganography] Mensaje final, longitud:', finalMessage.length)
+    console.log('[Steganography] Mensaje revelado:', finalMessage.substring(0, 50) + (finalMessage.length > 50 ? '...' : ''))
+
+    return finalMessage
+  } catch (error) {
+    console.error('[Steganography] Error durante la decodificación:', error)
+    throw error
+  }
+}
+
+/**
+ * Verifica si una imagen tiene un mensaje oculto
+ */
+export async function hasHiddenMessage(imageUrl: string): Promise<boolean> {
+  try {
+    const response = await fetch(imageUrl)
+    if (!response.ok) {
+      return false
+    }
+
+    const arrayBuffer = await response.arrayBuffer()
+    const fullData = new Uint8Array(arrayBuffer)
+
+    const encoder = new TextEncoder()
+    const delimiterArray = encoder.encode(DELIMITER)
+
+    // Buscar el delimitador
+    for (let i = 0; i <= fullData.length - delimiterArray.length; i++) {
+      let match = true
+      for (let j = 0; j < delimiterArray.length; j++) {
+        if (fullData[i + j] !== delimiterArray[j]) {
+          match = false
+          break
+        }
+      }
+      if (match) {
+        console.log('[Steganography] Mensaje oculto detectado')
+        return true
+      }
+    }
+
+    console.log('[Steganography] No se detectó mensaje oculto')
+    return false
+  } catch (error) {
+    console.error('[Steganography] Error verificando mensaje oculto:', error)
+    return false
+  }
 }
 
 /**
  * Check if an image has enough capacity for a message
+ * Note: With concatenation method, capacity is virtually unlimited
+ * Limited only by storage constraints
  */
 export function getImageCapacity(width: number, height: number): number {
-  // 3 bits per pixel (RGB channels)
-  const totalBits = width * height * 3
-  // 8 bits per character + delimiter
-  const delimiterLength = '###END###'.length
-  return Math.floor(totalBits / 8) - delimiterLength
+  // With concatenation, we can append any amount of data
+  // Return a large number to indicate virtually unlimited capacity
+  // In practice, limited by storage service constraints (e.g., Supabase 50MB limit)
+  return 50 * 1024 * 1024 // 50 MB
 }
